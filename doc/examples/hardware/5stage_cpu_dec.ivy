@@ -1169,5 +1169,49 @@ isolate cpu = {
                 }
             }
         } with cpu, trace, word, addr, reg, opc, id_ex, ex_stage, ex_mem, mem_wb.mem_props, decode_progress, ex_progress.stall_source
+
+        isolate wb_progress = {
+            explicit temporal property [wb_live] globally eventually mem_stage.w_valid
+            proof {
+                tactic l2s with {
+                    invariant globally eventually posedge_happens.now
+                    invariant globally (~ex_stage.m_valid -> eventually ex_stage.m_valid)
+                    invariant l2s_waiting & ($l2s_w. ~(eventually mem_stage.w_valid)) ->
+                        ~(globally eventually mem_stage.w_valid)
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually mem_stage.w_valid))) ->
+                        ~(eventually mem_stage.w_valid)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ($happened. ex_stage.m_valid) -> ex_stage.m_valid
+                    invariant ($was. ex_stage.m_valid) -> ex_stage.m_valid
+                    invariant ($was. ex_stage.m_valid) -> ~($happened. posedge_happens.now)
+                }
+            }
+        } with cpu, trace, word, addr, reg, opc, mem_stage, mem_progress.mem_live
+
+        isolate retirement = {
+            temporal property [all_instructions_eventually_executed]
+                forall T. globally (if_id.commit = T -> eventually mem_wb.commit = T)
+            proof {
+                tactic skolemize;
+                instantiate wb_progress.wb_live;
+                tactic l2s with {
+                    invariant globally eventually posedge_happens.now
+                    invariant globally eventually mem_stage.w_valid
+                    invariant mem_wb.commit <= if_id.commit
+                    invariant T0 <= if_id.commit -> l2s_d(T0)
+                    invariant (l2s_frozen | l2s_saved) & TC <= _T -> l2s_a(TC)
+                    invariant l2s_waiting & ($l2s_w. ~(if_id.commit = _T -> eventually mem_wb.commit = _T)) ->
+                        ~(globally (if_id.commit = _T -> eventually mem_wb.commit = _T))
+                    invariant (~l2s_waiting | ~($l2s_w. ~(if_id.commit = _T -> eventually mem_wb.commit = _T))) ->
+                        _T <= if_id.commit & mem_wb.commit < _T & ~(eventually mem_wb.commit = _T)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant l2s_saved -> ($l2s_s. mem_wb.commit) <= mem_wb.commit
+                    # A recurring valid WB slot advances the saved retirement tag.
+                    invariant ($was. mem_stage.w_valid) & mem_wb.commit = ($l2s_s. mem_wb.commit) -> mem_stage.w_valid
+                    invariant ($happened. mem_stage.w_valid) -> mem_stage.w_valid | ($l2s_s. mem_wb.commit) < mem_wb.commit
+                    invariant ($was. mem_stage.w_valid) & ($happened. posedge_happens.now) -> ($l2s_s. mem_wb.commit) < mem_wb.commit
+                }
+            }
+        } with cpu, trace, word, addr, reg, opc, if_id, id_ex, ex_mem, mem_wb, id_stage, ex_stage, mem_stage, wb_progress
     }
 }

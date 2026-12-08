@@ -361,6 +361,17 @@ isolate trace = {
 # ============================================================================
 
 isolate cpu = {
+    specification {
+        object tick = {
+            action raise
+            relation now
+            after init { now := false }
+            before raise { now := true; now := false }
+            invariant ~now
+        }
+        before posedge { call tick.raise }
+        temporal axiom [clock_runs] globally eventually tick.now
+    }
 
     specification {
 
@@ -641,8 +652,8 @@ isolate cpu = {
             specification {
                 # ---- tag chain: the ID/EX register sits between the if_id and
                 #      id_ex boundaries, so this stage relates their tags ----
-                invariant e_valid -> id_ex.commit.succ(if_id.commit)
-                invariant ~e_valid -> if_id.commit = id_ex.commit
+                invariant [occupied_tag] e_valid -> id_ex.commit.succ(if_id.commit)
+                invariant [empty_tag] ~e_valid -> if_id.commit = id_ex.commit
 
                 definition if_id.pc_writes_done = e_valid & (e_pred ~= trace.st(id_ex.commit).take_branch) & ~ex_stall
 
@@ -822,10 +833,11 @@ isolate cpu = {
             }
 
             specification {
+                invariant [empty_ex_allows_front] ~id_stage.e_valid -> ~ex_stall & ~pc_ex_we
                 # ---- tag chain: the EX/MEM register sits between the id_ex and
                 #      ex_mem boundaries, so this stage relates their tags ----
-                invariant m_valid -> ex_mem.commit.succ(id_ex.commit)
-                invariant ~m_valid -> id_ex.commit = ex_mem.commit
+                invariant [occupied_tag] m_valid -> ex_mem.commit.succ(id_ex.commit)
+                invariant [empty_tag] ~m_valid -> id_ex.commit = ex_mem.commit
             }
         }  with cpu, trace, word, addr, reg, opc, id_ex, ex_mem
     }
@@ -947,10 +959,11 @@ isolate cpu = {
             }
             
             specification {
+                invariant [wb_blocks] mem_stall -> w_valid
                 # ---- tag chain: the MEM/WB register sits between the ex_mem and
                 #      mem_wb boundaries, so this stage relates their tags ----
-                invariant w_valid -> mem_wb.commit.succ(ex_mem.commit)
-                invariant ~w_valid -> ex_mem.commit = mem_wb.commit
+                invariant [occupied_tag] w_valid -> mem_wb.commit.succ(ex_mem.commit)
+                invariant [empty_tag] ~w_valid -> ex_mem.commit = mem_wb.commit
 
                 # ---- the data memory tracks the trace (at the MEM boundary) ----
                 invariant mem(A) = trace.st(ex_mem.commit).mem(A) with ex_mem.ex_props.commit_bound
@@ -1140,4 +1153,104 @@ isolate cpu = {
     definition ex_stage.e_a = wb_stage.wb_a
     definition ex_stage.e_b = wb_stage.wb_b
     definition ex_stage.mem_stall = mem_stage.mem_stall
+
+    # A squashed fetch need not reach EX. The resolving EX instruction
+    # already witnesses front-end progress in that case.
+    private {
+        isolate fetch_progress = {
+            explicit temporal property [live] globally eventually (if_stage.d_valid | id_stage.e_valid)
+            proof {
+                tactic l2s with {
+                    invariant globally eventually tick.now
+                    invariant l2s_waiting & ($l2s_w. ~(eventually (if_stage.d_valid | id_stage.e_valid))) ->
+                        ~(globally eventually (if_stage.d_valid | id_stage.e_valid))
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually (if_stage.d_valid | id_stage.e_valid)))) ->
+                        ~(eventually (if_stage.d_valid | id_stage.e_valid))
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ~($happened. tick.now)
+                }
+            }
+        } with cpu, if_stage, if_id, ex_stage.empty_ex_allows_front
+
+        isolate decode_progress = {
+            explicit temporal property [live] globally eventually id_stage.e_valid
+            proof {
+                instantiate fetch_progress.live;
+                tactic l2s with {
+                    invariant globally eventually tick.now
+                    invariant globally eventually (if_stage.d_valid | id_stage.e_valid)
+                    invariant l2s_waiting & ($l2s_w. ~(eventually id_stage.e_valid)) -> ~(globally eventually id_stage.e_valid)
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually id_stage.e_valid))) -> ~(eventually id_stage.e_valid)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ($happened. if_stage.d_valid | id_stage.e_valid) -> if_stage.d_valid
+                    invariant ($was. if_stage.d_valid) -> if_stage.d_valid
+                    invariant ($was. if_stage.d_valid) -> ~($happened. tick.now)
+                }
+            }
+        } with cpu, id_stage, if_id, id_ex, ex_stage.empty_ex_allows_front, fetch_progress
+
+        isolate mem_progress = {
+            explicit temporal property [live] globally eventually (ex_stage.m_valid | mem_stage.w_valid)
+            proof {
+                instantiate decode_progress.live;
+                tactic l2s with {
+                    invariant globally eventually tick.now
+                    invariant globally eventually id_stage.e_valid
+                    invariant l2s_waiting & ($l2s_w. ~(eventually (ex_stage.m_valid | mem_stage.w_valid))) ->
+                        ~(globally eventually (ex_stage.m_valid | mem_stage.w_valid))
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually (ex_stage.m_valid | mem_stage.w_valid)))) ->
+                        ~(eventually (ex_stage.m_valid | mem_stage.w_valid))
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ($happened. id_stage.e_valid) -> id_stage.e_valid
+                    invariant ($was. id_stage.e_valid) -> id_stage.e_valid
+                    invariant ($was. id_stage.e_valid) -> ~($happened. tick.now)
+                }
+            }
+        } with cpu, ex_stage, id_ex, ex_mem, mem_stage.wb_blocks, decode_progress
+
+        isolate wb_progress = {
+            explicit temporal property [live] globally eventually mem_stage.w_valid
+            proof {
+                instantiate mem_progress.live;
+                tactic l2s with {
+                    invariant globally eventually tick.now
+                    invariant globally eventually (ex_stage.m_valid | mem_stage.w_valid)
+                    invariant l2s_waiting & ($l2s_w. ~(eventually mem_stage.w_valid)) -> ~(globally eventually mem_stage.w_valid)
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually mem_stage.w_valid))) -> ~(eventually mem_stage.w_valid)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ($happened. ex_stage.m_valid | mem_stage.w_valid) -> ex_stage.m_valid
+                    invariant ($was. ex_stage.m_valid) -> ex_stage.m_valid
+                    invariant ($was. ex_stage.m_valid) -> ~($happened. tick.now)
+                }
+            }
+        } with cpu, mem_stage, ex_mem, mem_wb, mem_progress
+
+        isolate retirement = {
+            temporal property [all_instructions_eventually_executed]
+                forall T. globally (if_id.commit = T -> eventually mem_wb.commit = T)
+            proof {
+                tactic skolemize;
+                instantiate wb_progress.live;
+                tactic l2s with {
+                    invariant globally eventually tick.now
+                    invariant globally eventually mem_stage.w_valid
+                    invariant mem_wb.commit <= if_id.commit
+                    invariant T0 <= if_id.commit -> l2s_d(T0)
+                    invariant (l2s_frozen | l2s_saved) & TC <= _T -> l2s_a(TC)
+                    invariant l2s_waiting & ($l2s_w. ~(if_id.commit = _T -> eventually mem_wb.commit = _T)) ->
+                        ~(globally (if_id.commit = _T -> eventually mem_wb.commit = _T))
+                    invariant (~l2s_waiting | ~($l2s_w. ~(if_id.commit = _T -> eventually mem_wb.commit = _T))) ->
+                        _T <= if_id.commit & mem_wb.commit < _T & ~(eventually mem_wb.commit = _T)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant l2s_saved -> ($l2s_s. mem_wb.commit) <= mem_wb.commit
+                    invariant ($was. mem_stage.w_valid) & mem_wb.commit = ($l2s_s. mem_wb.commit) -> mem_stage.w_valid
+                    invariant ($happened. mem_stage.w_valid) -> mem_stage.w_valid | ($l2s_s. mem_wb.commit) < mem_wb.commit
+                    invariant ($was. mem_stage.w_valid) & ($happened. tick.now) -> ($l2s_s. mem_wb.commit) < mem_wb.commit
+                }
+            }
+        } with cpu, trace, if_id, mem_wb, wb_progress,
+               id_stage.occupied_tag, id_stage.empty_tag,
+               ex_stage.occupied_tag, ex_stage.empty_tag,
+               mem_stage.occupied_tag, mem_stage.empty_tag
+    }
 }
