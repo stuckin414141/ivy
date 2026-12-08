@@ -47,6 +47,18 @@ interpret opc -> bv[3]
 
 export action posedge
 
+# Apple signal0 idiom: the event is observable inside raise, but cannot
+# remain asserted between actions and satisfy fairness on an idle execution.
+module signal0 = {
+    action raise
+    specification {
+        relation now
+        after init { now := false }
+        before raise { now := true; now := false }
+        invariant ~now
+    }
+}
+
 # Initial memory contents. These are immutable, uninterpreted functions (they
 # are never assigned), so they represent an arbitrary-but-fixed initial memory
 # image. Both the implementation (cpu) and the reference model (trace.arch)
@@ -361,10 +373,19 @@ isolate trace = {
 # ============================================================================
 
 isolate cpu = {
-
     specification {
 
         # ---- CPU ghost state ----------------------------------------------
+        instance posedge_happens : signal0
+        before posedge { call posedge_happens.raise }
+        temporal axiom [clock_runs] globally eventually posedge_happens.now
+
+        # Sample the enable at an actual edge; its combinational level between
+        # edges is not a grant to an upstream stage.
+        var granted : bool
+        after init { granted := false }
+        after posedge { granted := ~ex_stall }
+
         # Here, we advance the trace when the CPU successfully fetches an instruction
         
         # The per-stage tag advances live in the stage specs; here we only
@@ -464,7 +485,7 @@ isolate cpu = {
             }
         } with cpu, trace, word, addr, reg, opc, if_id
     }
-        
+
     # Specification of the IF/ID stage interface
     #
     # Note: this specification is in a "private" section so that it is used
@@ -484,6 +505,16 @@ isolate cpu = {
                 var commit : trace.tag
                 var pc_reserved : bool # pc is shadowed by instruction in later stage
                 wire pc_writes_done : bool    # true if last downstream pc write finished
+
+                # Bounds on what can survive an edge: stalled IF retains a valid
+                # word; ID can block fetch only for a retained or incoming branch.
+                var held_valid : bool
+                var may_block : bool
+                after init { held_valid := false; may_block := false }
+                after posedge {
+                    held_valid := ex_stall & old if_stage.d_valid;
+                    may_block := if_stage.id_fetch_stall if ex_stall else old if_stage.d_valid
+                }
 
                 after init {
                     commit := 0;
@@ -528,6 +559,7 @@ isolate cpu = {
                     # does not fetch, so any valid instruction still in IF/ID must
                     # itself be that pending taken branch.
                     invariant [pc_no_early] pc_reserved & if_stage.d_valid -> trace.st(commit).take_branch
+                    invariant [holds_valid] held_valid -> if_stage.d_valid
                 }
             } with cpu, trace, word, addr, reg, opc, if_id, if_stage
 
@@ -537,6 +569,7 @@ isolate cpu = {
 
                 specification {
                     invariant [pc_resv_stall]  pc_reserved -> if_stage.id_fetch_stall with if_props.commit_bound
+                    invariant [blocked_only_by_branch] if_stage.id_fetch_stall -> may_block
 
                     invariant [pc_we_track] ex_stage.pc_ex_we -> pc_reserved
                         with id_ex.ex_props.pc_we_track, id_ex.ex_props.pc_wval_track, if_props.commit_bound, if_props.pc_no_early
@@ -619,6 +652,9 @@ isolate cpu = {
                 # commit + 1 when it holds a valid instruction.
 
                 var commit : trace.tag
+                var held_valid : bool
+                after init { held_valid := false }
+                after posedge { held_valid := ex_stall & old id_stage.e_valid }
 
                 after init {
                     commit := 0;
@@ -641,7 +677,8 @@ isolate cpu = {
 
                     # ---- the ID/EX pipe register tracks the trace ----
                     invariant [e_ir_track] id_stage.e_valid -> id_stage.e_ir = trace.st(commit).fetched
-
+                    # Liveness
+                    invariant [holds_valid] held_valid -> id_stage.e_valid
                 } with cpu, trace, word, addr, reg, opc, if_id, id_ex, id_stage
 
 
@@ -661,7 +698,7 @@ isolate cpu = {
             }
         }
     }
-    
+
     # ---- execute stage (EX) ------------------------------------------------
     # The execute stage owns the EX/MEM pipe register (m_ir/m_valid/m_res/
     # m_addr/m_store) -- its registered output -- the register file, and the
@@ -763,7 +800,7 @@ isolate cpu = {
             }
         }  with cpu, trace, word, addr, reg, opc, id_ex, ex_mem
     }
-        
+
     # Specification of interface at the EX/MEM boundary
 
     private {
@@ -808,8 +845,6 @@ isolate cpu = {
                 invariant (ex_stage.m_valid & (trace.st(commit).opcode = 1 | trace.st(commit).opcode = 2
                                                | trace.st(commit).opcode = 3))
                               -> ex_stage.m_res = trace.st(commit).res
-
-
             }  with cpu, trace, word, addr, reg, opc, id_ex, ex_stage, ex_mem
 
             isolate mem_props = {
@@ -921,6 +956,7 @@ isolate cpu = {
                 # (The tag-chain invariants relating ex_mem.commit and this
                 # boundary's commit live in mem_stage, which sits between them.)
                 invariant [commit_bound] commit <= trace.now
+                invariant [stall_valid] mem_stage.mem_stall -> mem_stage.w_valid
 
                 # ---- the MEM/WB pipe register tracks the trace ----
                 invariant mem_stage.w_valid -> mem_stage.w_ir = trace.st(commit).fetched
@@ -930,12 +966,25 @@ isolate cpu = {
                                                 | trace.st(commit).opcode = 3 | trace.st(commit).opcode = 4))
                               -> mem_stage.w_val = trace.st(commit).res
 
+                explicit temporal property [mem_implies_no]
+                    globally (~ex_stage.m_valid -> eventually ~mem_stage.w_valid)
+                proof {
+                    tactic l2s with {
+                        invariant globally eventually posedge_happens.now
+                        invariant l2s_waiting & ($l2s_w. ~(~ex_stage.m_valid -> eventually ~mem_stage.w_valid)) ->
+                            ~(globally (~ex_stage.m_valid -> eventually ~mem_stage.w_valid))
+                        invariant (~l2s_waiting | ~($l2s_w. ~(~ex_stage.m_valid -> eventually ~mem_stage.w_valid))) ->
+                            ~ex_stage.m_valid & ~(eventually ~mem_stage.w_valid)
+                        invariant (l2s_frozen | l2s_saved) -> ~l2s_waiting
+                        # An edge would already have copied the MEM bubble to WB.
+                        invariant ~($happened. posedge_happens.now)
+                    }
+                }
             } with cpu, trace, word, addr, reg, opc, ex_mem, mem_stage, mem_wb
 
             isolate wb_props = {
                 invariant [wb_a_track] wb_stage.wb_a = trace.st(commit).rf(ex_stage.e_ra) with mem_props.commit_bound, wb_stage.rf_track
                 invariant [wb_b_track] wb_stage.wb_b = trace.st(commit).rf(ex_stage.e_rb) with mem_props.commit_bound, wb_stage.rf_track
-
             } with cpu, trace, word, addr, reg, opc, mem_wb, wb_stage
 
         }
@@ -1014,4 +1063,111 @@ isolate cpu = {
     definition ex_stage.e_a = wb_stage.wb_a
     definition ex_stage.e_b = wb_stage.wb_b
     definition ex_stage.mem_stall = mem_stage.mem_stall
+
+    # Ivy admits temporal guarantees in declaration order: WB drain, EX grant,
+    # fetch recurrence, decode recurrence, then MEM recurrence.
+
+    private {
+        isolate ex_progress = {
+            invariant [stall_source] ex_stall -> ex_stage.m_valid | mem_stage.w_valid
+                with mem_wb.mem_props.stall_valid
+            invariant [bubble_on_stall] ~granted -> ~ex_stage.m_valid
+            explicit temporal property [unstalled] globally eventually granted
+            proof {
+                instantiate mem_wb.mem_props.mem_implies_no;
+                tactic l2s with {
+                    invariant globally eventually posedge_happens.now
+                    invariant globally (~ex_stage.m_valid -> eventually ~mem_stage.w_valid)
+                    invariant l2s_waiting & ($l2s_w. ~(eventually granted)) ->
+                        ~(globally eventually granted)
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually granted))) ->
+                        ~(eventually granted)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ($happened. ~mem_stage.w_valid) -> ~mem_stage.w_valid
+                    invariant ($was. ~mem_stage.w_valid) -> ~mem_stage.w_valid
+                    invariant ($was. ~mem_stage.w_valid) -> ~($happened. posedge_happens.now)
+                }
+            }
+        } with cpu, trace, word, addr, reg, opc, id_ex, ex_stage, ex_mem, mem_wb.mem_props
+
+        isolate fetch_progress = {
+            explicit temporal property [if_always_live]
+                globally eventually if_stage.d_valid
+            proof {
+                instantiate ex_progress.unstalled;
+                tactic l2s with {
+                    invariant globally eventually posedge_happens.now
+                    invariant globally eventually granted
+                    invariant l2s_waiting & ($l2s_w. ~(eventually if_stage.d_valid)) ->
+                        ~(globally eventually if_stage.d_valid)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually if_stage.d_valid))) ->
+                        ~(eventually if_stage.d_valid)
+                    # With IF permanently empty, one unstalled edge
+                    # clears any branch block. The next must fetch.
+                    invariant ($was. ~if_id.may_block) -> ~if_id.may_block
+                    invariant ($was. ~granted) & ($happened. granted) -> ~if_id.may_block
+                    invariant ($happened. posedge_happens.now) -> ~if_id.may_block | ~granted
+                    invariant ($was. ~if_id.may_block & ~granted) -> ~($happened. granted)
+                    invariant ($was. ~if_id.may_block) & ($happened. posedge_happens.now) -> ~granted
+                }
+            }
+        } with cpu, trace, word, addr, reg, opc, if_id, if_stage, ex_progress.unstalled
+
+        isolate decode_progress = {
+            explicit temporal property [id_always_live]
+                globally eventually id_stage.e_valid
+            proof {
+                instantiate fetch_progress.if_always_live;
+                instantiate ex_progress.unstalled;
+                tactic l2s with {
+                    invariant globally eventually posedge_happens.now
+                    invariant globally eventually granted
+                    invariant globally eventually if_stage.d_valid
+                    invariant l2s_waiting & ($l2s_w. ~(eventually id_stage.e_valid)) ->
+                        ~(globally eventually id_stage.e_valid)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually id_stage.e_valid))) ->
+                        ~(eventually id_stage.e_valid)
+                    # Under permanent ID starvation, a valid IF word
+                    # must remain pending: otherwise ID accepted it.
+                    invariant ($was. if_stage.d_valid) -> if_stage.d_valid | if_id.held_valid
+                    invariant ($happened. if_stage.d_valid) -> if_stage.d_valid | if_id.held_valid
+                    invariant ($was. if_stage.d_valid & ~granted) -> ~($happened. granted)
+                    invariant ($was. if_stage.d_valid) & ($happened. posedge_happens.now) -> ~granted
+                }
+            }
+        } with cpu, trace, word, addr, reg, opc, if_id, id_ex, id_stage, fetch_progress, ex_progress.unstalled
+
+        isolate mem_progress = {
+            temporal property [mem_live] globally (~ex_stage.m_valid -> eventually ex_stage.m_valid)
+            proof {
+                instantiate decode_progress.id_always_live;
+                instantiate mem_wb.mem_props.mem_implies_no;
+                tactic l2s with {
+                    invariant globally eventually posedge_happens.now
+                    invariant globally eventually id_stage.e_valid
+                    invariant globally (~ex_stage.m_valid -> eventually ~mem_stage.w_valid)
+                    invariant l2s_waiting &
+                        ($l2s_w. ~(~ex_stage.m_valid -> eventually ex_stage.m_valid)) ->
+                        ~(globally (~ex_stage.m_valid -> eventually ex_stage.m_valid))
+                    invariant (~l2s_waiting |
+                        ~($l2s_w. ~(~ex_stage.m_valid -> eventually ex_stage.m_valid))) ->
+                        ~(eventually ex_stage.m_valid)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    # On the bad suffix, an edge losing valid ID would
+                    # already have delivered that instruction to MEM.
+                    # held_valid records the stalled edge; ID's holds_valid
+                    # interface guarantees that this implies e_valid.
+                    invariant ($was. id_stage.e_valid) -> id_stage.e_valid | id_ex.held_valid
+                    invariant ($happened. id_stage.e_valid) -> id_stage.e_valid | id_ex.held_valid
+                    invariant ($was. id_stage.e_valid) & ($happened. ~mem_stage.w_valid) ->
+                        ~mem_stage.w_valid
+                    invariant ($was. id_stage.e_valid & ~mem_stage.w_valid) -> ~mem_stage.w_valid
+                    invariant ($was. id_stage.e_valid & ~mem_stage.w_valid) ->
+                        ~($happened. posedge_happens.now)
+                }
+            }
+        } with cpu, trace, word, addr, reg, opc, id_ex, ex_stage, ex_mem, mem_wb.mem_props, decode_progress, ex_progress.stall_source
+    }
 }

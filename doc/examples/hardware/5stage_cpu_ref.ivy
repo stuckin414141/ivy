@@ -57,6 +57,26 @@ interpret opc -> bv[3]
 
 export action posedge
 
+module signal0 = {
+    action raise 
+
+    specification {
+        relation now
+        after init { now := false; }
+        before raise {
+            now := true; 
+            now := false;
+        }
+        invariant ~now
+    }
+}
+
+instance posedge_happens : signal0
+
+before posedge {
+    call posedge_happens.raise;
+}
+
 # Initial memory contents. These are immutable, uninterpreted functions (they
 # are never assigned), so they represent an arbitrary-but-fixed initial memory
 # image. Both the implementation (cpu) and the reference model (trace.arch)
@@ -350,6 +370,8 @@ isolate trace = {
 
 object cpu = {
 
+    var w_valid : bool
+
     specification {
 
         # ---- reference tags (ghost) --------------------------------------
@@ -426,6 +448,51 @@ object cpu = {
         invariant (w_valid & w_opcode = 3) -> w_val = (0:addr) :: trace.st(commit).target
         invariant (w_valid & w_opcode = 4) -> w_val = trace.st(commit).mem(trace.st(commit).mem_addr)
 
+        temporal property [all_instructions_eventually_executed] 
+            forall T. 
+            (globally eventually posedge_happens.now)-> 
+            globally (dcommit = T -> (eventually commit = T))
+        proof {
+            # TODO: read how l2s_d and l2s_a are both derived automatically
+            tactic skolemize;
+            tactic l2s with 
+            invariant (T0 > commit & T0 < dcommit) -> l2s_d(T0)
+            invariant T0 <= dcommit -> l2s_d(T0)
+            invariant l2s_d(mcommit) & l2s_d(ecommit)
+
+            # We saved dcommit/ecommit/mcommit
+            invariant l2s_saved -> ($l2s_s. dcommit) <= dcommit
+            invariant l2s_saved -> ($l2s_s. ecommit) <= ecommit
+            invariant l2s_saved -> ($l2s_s. mcommit) <= mcommit
+            invariant l2s_saved -> ($l2s_s. commit) <= commit
+
+            invariant commit <= dcommit 
+
+            # TODO: WTF does this mean? Look at the CAV 2024 examples
+            invariant (l2s_waiting & 
+                        ($l2s_w. ~((dcommit = _T) -> (eventually commit = _T)))) -> 
+                            ~(globally ((dcommit = _T) -> (eventually commit = _T)))
+            invariant (~l2s_waiting | 
+                        ~($l2s_w. ~((dcommit = _T) -> (eventually commit = _T)))) -> (_T <= dcommit & commit < _T & ~(eventually (commit = _T)))
+
+            invariant l2s_saved -> ($l2s_s. commit) < _T
+            invariant (l2s_frozen | l2s_saved) & TC <= _T -> l2s_a(TC)
+
+            invariant globally eventually posedge_happens.now
+
+            invariant ~(l2s_waiting & l2s_frozen) & 
+                        ~(l2s_waiting & l2s_saved) &
+                        ~(l2s_frozen & l2s_saved)
+            invariant globally eventually w_valid 
+
+            invariant (($was. w_valid) & (commit = ($l2s_s. commit))) -> w_valid 
+
+            invariant ($happened. w_valid) -> w_valid | (($l2s_s. commit) < commit) 
+
+            invariant (($was. w_valid) & ($happened. posedge_happens.now) -> 
+                        ($l2s_s. commit) < commit)
+        }
+
         # ---- ghost bookkeeping ------------------------------------------
         # The reference tags and the trace step are ghost state. We update
         # them here, in the specification, rather than in the datapath
@@ -464,7 +531,6 @@ object cpu = {
     var m_addr : addr               #   memory address (LD/ST)
     var m_store : word              #   store data (ST)
     var w_ir : word                 # MEM/WB
-    var w_valid : bool
     var w_val : word                #   value to write to rf
 
     # ---- decode wires ----
@@ -536,6 +602,71 @@ object cpu = {
         rf(R) := 0;
         mem(A) := init_mem(A);
         imem(A) := init_imem(A);
+    }
+
+    # Distances on a suffix missing the indicated event. Each clock edge
+    # either ends that suffix or strictly decreases its distance.
+    specification {
+        function stall_dist : opc
+        definition stall_dist = (2 if m_valid else (1 if w_valid else 0))
+        function mem_dist : opc
+        definition mem_dist = (4 if w_valid else (1 if e_valid else (2 if d_valid else 3)))
+        function wb_dist : opc
+        definition wb_dist = (1 if m_valid else (2 if e_valid else (3 if d_valid else 4)))
+    }
+
+    temporal property [w_valid_eventually_valid]
+        (globally eventually posedge_happens.now) ->
+        (globally eventually ~ex_stall) & (globally eventually m_valid) & (globally eventually w_valid)
+    proof {
+        tactic ranking with {
+            invariant ~(globally eventually ~ex_stall) | (globally ex_stall) |
+                      ~(globally eventually m_valid) | (globally ~m_valid) |
+                      ~(globally eventually w_valid) | (globally ~w_valid)
+            # Once a bad suffix starts, its pipeline rank preempts the wait below.
+            definition work_start[1] = true
+            definition work_invar[1] = true
+            definition work_created[1](K:opc) = true
+            definition work_needed[1](K:opc) = (globally ex_stall) -> K < stall_dist
+            definition work_progress[1] = posedge_happens.now
+            definition work_helpful[1] = globally ex_stall
+
+            definition work_start[2] = true
+            definition work_invar[2] = true
+            definition work_created[2](K:opc) = true
+            definition work_needed[2](K:opc) = (globally ~m_valid) -> K < mem_dist
+            definition work_progress[2] = posedge_happens.now
+            definition work_helpful[2] = globally ~m_valid
+
+            definition work_start[3] = true
+            definition work_invar[3] = true
+            definition work_created[3](K:opc) = true
+            definition work_needed[3](K:opc) = (globally ~w_valid) -> K < wb_dist
+            definition work_progress[3] = posedge_happens.now
+            definition work_helpful[3] = globally ~w_valid
+
+            # A failed recurrence guarantees its own permanent bad suffix eventually.
+            definition work_start[4] = true
+            definition work_invar[4] = true
+            definition work_created[4] = true
+            definition work_needed[4] = ~(globally ex_stall)
+            definition work_helpful[4] = ~(globally eventually ~ex_stall) & ~(globally ex_stall)
+            definition work_progress[4] = globally ex_stall
+
+            definition work_start[5] = true
+            definition work_invar[5] = true
+            definition work_created[5] = true
+            definition work_needed[5] = ~(globally ~m_valid)
+            definition work_helpful[5] = ~(globally eventually m_valid) & ~(globally ~m_valid)
+            definition work_progress[5] = globally ~m_valid
+
+            definition work_start[6] = true
+            definition work_invar[6] = true
+            definition work_created[6] = true
+            definition work_needed[6] = ~(globally ~w_valid)
+            definition work_helpful[6] = ~(globally eventually w_valid) & ~(globally ~w_valid)
+            definition work_progress[6] = globally ~w_valid
+        }
     }
 
     # ---- clock edge ----
