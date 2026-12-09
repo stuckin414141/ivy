@@ -73,6 +73,20 @@ interpret bit -> bv[1]
 
 export action posedge
 
+# A pulse, not a latched level: fairness requires actual clock edges.
+module signal0(posedge,enabled) = {
+    action raise
+    specification {
+        relation now
+        after init { now := false }
+        before raise { now := true; now := false }
+        invariant ~now
+        before posedge { if enabled { call raise } }
+    }
+}
+instance posedge_happens : signal0(posedge,true)
+temporal axiom [clock_runs] globally eventually posedge_happens.now
+
 # Initial memory contents. These are immutable, uninterpreted functions (they
 # are never assigned), so they represent an arbitrary-but-fixed initial memory
 # image. Both the implementation (cpu) and the reference model (trace.arch)
@@ -291,8 +305,10 @@ isolate trace = {
         action step = {
             arch.step;
             arch.prepare;
-            now := now.next;
-            st(now) := current;
+            # Publish the new index only after its trace entry is initialized.
+            var next_tag := now.next;
+            st(next_tag) := current;
+            now := next_tag;
         }
 
         invariant st(now).pc = arch.pc
@@ -867,6 +883,307 @@ object cpu = {
             }
         }
     }
+
+    specification {
+        # The cache already samples its stall. Only the EX decision needs a
+        # CPU-side sample; neither decision is recomputed from post-edge state.
+        object ex_history = {
+            var denied : bool
+            after init { denied := false }
+            after posedge { denied := ex_stall }
+        }
+    }
+
+    isolate cache_request_progress = {
+        explicit temporal property [stable] globally idc.data_stable
+        proof {
+            tactic invariance
+        }
+    } with cpu, trace, posedge, addr
+
+    isolate cache_clock_progress = {
+        explicit temporal property [clock_live]
+            globally eventually idc.progress_clock.now
+        proof {
+            tactic l2s with {
+                invariant globally eventually posedge_happens.now
+                invariant l2s_waiting & ($l2s_w. ~(eventually idc.progress_clock.now)) ->
+                    ~(globally eventually idc.progress_clock.now)
+                invariant (~l2s_waiting | ~($l2s_w. ~(eventually idc.progress_clock.now))) ->
+                    ~(eventually idc.progress_clock.now)
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                invariant ~($happened. posedge_happens.now)
+            }
+        }
+    } with posedge, posedge_happens, idc.progress_clock, clock_runs
+
+    isolate data_progress = {
+        explicit temporal property [unstalled] globally eventually ~dmem_stall
+        proof {
+            instantiate cache_clock_progress.clock_live;
+            instantiate cache_request_progress.stable;
+            instantiate idc.data_progress.unstalled;
+            tactic l2s with {
+                invariant globally eventually idc.progress_clock.now
+                invariant globally idc.data_stable
+                invariant globally eventually ~idc.data_stall
+                invariant l2s_waiting & ($l2s_w. ~(eventually ~dmem_stall)) ->
+                    ~(globally eventually ~dmem_stall)
+                invariant (~l2s_waiting | ~($l2s_w. ~(eventually ~dmem_stall))) ->
+                    ~(eventually ~dmem_stall)
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                invariant ~($happened. ~idc.data_stall)
+            }
+        }
+
+        # `unstalled` is the port-level guarantee. Hazard drain needs the
+        # decision at an actual edge: only then can a bubble enter MEM.
+        explicit temporal property [sampled] globally eventually ~idc.held_data_stall
+        proof {
+            instantiate cache_clock_progress.clock_live;
+            instantiate cache_request_progress.stable;
+            instantiate idc.data_progress.sampled_unstalled;
+            tactic l2s with {
+                invariant globally eventually idc.progress_clock.now
+                invariant globally idc.data_stable
+                invariant globally eventually ~idc.held_data_stall
+                invariant l2s_waiting & ($l2s_w. ~(eventually ~idc.held_data_stall)) ->
+                    ~(globally eventually ~idc.held_data_stall)
+                invariant (~l2s_waiting | ~($l2s_w. ~(eventually ~idc.held_data_stall))) ->
+                    ~(eventually ~idc.held_data_stall)
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+            }
+        }
+    } with posedge, idc.progress_clock, idc.request_history, cache_clock_progress.clock_live,
+        idc.data_progress.unstalled, idc.data_progress.sampled_unstalled,
+        cache_request_progress.stable, dmem_stall
+
+    isolate hazard_progress = {
+        explicit temporal property [sampled] globally eventually ~ex_history.denied
+        proof {
+            instantiate data_progress.sampled;
+            tactic l2s with {
+                invariant globally eventually posedge_happens.now
+                invariant globally eventually ~idc.held_data_stall
+                invariant ex_stall -> e_valid & (m_valid | w_valid)
+                invariant ex_history.denied & ~idc.held_data_stall -> ~m_valid
+                invariant l2s_waiting & ($l2s_w. ~(eventually ~ex_history.denied)) ->
+                    ~(globally eventually ~ex_history.denied)
+                invariant (~l2s_waiting | ~($l2s_w. ~(eventually ~ex_history.denied))) ->
+                    ~(eventually ~ex_history.denied)
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                invariant ($was. ~m_valid) -> ~m_valid
+                invariant ($was. ~m_valid) & ($happened. posedge_happens.now) -> ~w_valid
+                invariant ($was. ~m_valid & ~w_valid) -> ~m_valid & ~w_valid
+                invariant ($was. ~m_valid & ~w_valid) -> ~($happened. posedge_happens.now)
+                invariant ($happened. ~idc.held_data_stall) -> ~m_valid
+            }
+        }
+
+        explicit temporal property [unstalled] globally eventually ~ex_stall
+        proof {
+            instantiate sampled;
+            tactic l2s with {
+                invariant globally eventually posedge_happens.now
+                invariant globally eventually ~ex_history.denied
+                invariant l2s_waiting & ($l2s_w. ~(eventually ~ex_stall)) ->
+                    ~(globally eventually ~ex_stall)
+                invariant (~l2s_waiting | ~($l2s_w. ~(eventually ~ex_stall))) ->
+                    ~(eventually ~ex_stall)
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                invariant ($was. ex_history.denied) -> ex_history.denied
+                invariant ($happened. posedge_happens.now) -> ex_history.denied
+                invariant ($was. ex_history.denied) ->
+                    ~($happened. ~ex_history.denied)
+            }
+        }
+    } with cpu, trace, posedge, posedge_happens, clock_runs, data_progress.sampled
+
+    specification {
+        wire accepting : bool
+        definition accepting = ~ex_stall & ~dmem_stall
+        instance grant_happens : signal0(posedge,accepting)
+    }
+
+    isolate joint_progress = {
+        # One joint guarantee: both stalls are clear at an actual transfer edge.
+        explicit temporal property [enabled] globally eventually grant_happens.now
+        proof {
+            instantiate hazard_progress.sampled;
+            instantiate data_progress.sampled;
+            tactic l2s with {
+                invariant globally eventually ~ex_history.denied
+                invariant globally eventually ~idc.held_data_stall
+                invariant globally eventually posedge_happens.now
+                invariant idc.held_data_stall & ~ex_history.denied -> ~ex_stall
+
+                # Boilerplate
+                invariant l2s_waiting & ($l2s_w. ~(eventually grant_happens.now)) ->
+                    ~(globally eventually grant_happens.now)
+                invariant (~l2s_waiting | ~($l2s_w. ~(eventually grant_happens.now))) ->
+                    ~(eventually grant_happens.now)
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+
+                # After an edge without a grant, some stage was denied. If
+                # only MEM was denied, EX stays ready until the first MEM grant.
+                invariant ($happened. posedge_happens.now) -> ex_history.denied | idc.held_data_stall
+                invariant ($was. ~ex_history.denied & idc.held_data_stall) ->
+                    ~ex_history.denied & idc.held_data_stall
+                invariant ($was. ~ex_history.denied & idc.held_data_stall) ->
+                    ~($happened. ~idc.held_data_stall)
+                invariant ($was. ex_history.denied) & ($happened. ~ex_history.denied) ->
+                    ~ex_history.denied & idc.held_data_stall
+            }
+        }
+    } with cpu, trace, posedge, posedge_happens, clock_runs,
+        hazard_progress.sampled, data_progress.sampled
+
+    isolate decode_progress = {
+        # If decode has not reached now, it holds a correct-path word which
+        # cannot be squashed. The next accepting edge advances its tag.
+        explicit temporal property [tag_reaches]
+            forall T. globally (trace.now = T & ~trace.st(T).error ->
+                eventually dcommit = T)
+        proof {
+            tactic skolemize;
+            instantiate joint_progress.enabled;
+            tactic l2s with {
+                # invariant globally eventually grant_happens.now
+                invariant ~trace.error(trace.st(trace.now)) & dcommit ~= trace.now ->
+                    dcommit.succ(trace.now) & d_valid & ~d_shadow & ~mispredict
+
+                # Boilerplate
+                invariant l2s_waiting &
+                    ($l2s_w. ~(trace.now = _T & ~trace.error(trace.st(_T)) ->
+                        eventually dcommit = _T)) ->
+                    ~(globally (trace.now = _T & ~trace.error(trace.st(_T)) ->
+                        eventually dcommit = _T))
+                invariant (~l2s_waiting |
+                    ~($l2s_w. ~(trace.now = _T & ~trace.error(trace.st(_T)) ->
+                        eventually dcommit = _T))) ->
+                    trace.now = _T & ~trace.error(trace.st(_T)) &
+                    ~(eventually dcommit = _T)
+
+                
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                invariant ~($happened. grant_happens.now)
+            }
+        }
+    } with cpu, trace, posedge, joint_progress.enabled
+
+    isolate top_progress = {
+        # A later fetch may enter error while the tag at decode is still clean.
+        invariant dcommit <= trace.now
+        invariant d_valid & ~d_shadow -> dcommit < trace.now
+        invariant trace.st(trace.now).error & ~trace.st(dcommit).error &
+            dcommit.succ(U) -> trace.st(U).error
+        invariant trace.st(trace.now).error & ~trace.st(dcommit).error &
+            spec_wrong -> d_valid & ~d_shadow
+        invariant d_shadow & ~trace.st(dcommit).error -> ~trace.st(trace.now).error
+        invariant ~trace.st(dcommit).error ->
+            (ecommit.succ(dcommit) if e_valid else (ecommit = dcommit))
+        explicit temporal property [decoded_retires]
+            forall T. globally (dcommit = T & ~trace.st(T).error -> eventually commit = T)
+        proof {
+            tactic skolemize;
+            instantiate joint_progress.enabled;
+            tactic l2s with {
+                invariant globally eventually grant_happens.now
+                invariant (commit.succ(mcommit) if w_valid else (commit = mcommit))
+                invariant (mcommit.succ(ecommit) if m_valid else (mcommit = ecommit))
+                invariant ecommit < dcommit -> e_valid & ecommit.succ(dcommit)
+                invariant ~trace.error(trace.st(dcommit)) -> ecommit <= dcommit
+                invariant l2s_waiting &
+                    ($l2s_w. ~(dcommit = _T & ~trace.error(trace.st(_T)) -> eventually commit = _T)) ->
+                    ~(globally (dcommit = _T & ~trace.error(trace.st(_T)) -> eventually commit = _T))
+                invariant (~l2s_waiting |
+                    ~($l2s_w. ~(dcommit = _T & ~trace.error(trace.st(_T)) -> eventually commit = _T))) ->
+                    commit < _T & _T <= dcommit & ~(eventually commit = _T)
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                # A grant moves T across the next occupied boundary. Once a
+                # boundary reaches T it cannot fall behind it again.
+                invariant ($happened. grant_happens.now) -> _T <= ecommit
+                invariant ($was. _T <= ecommit) -> _T <= ecommit
+                invariant ($was. _T <= mcommit) -> _T <= mcommit
+                invariant ($was. _T <= mcommit) -> ~($happened. grant_happens.now)
+                invariant ($was. _T <= ecommit) & ($happened. grant_happens.now) -> _T <= mcommit
+            }
+        }
+    } with cpu, trace, posedge, joint_progress.enabled
+
+    isolate writeback_progress = {
+        invariant T <= U & U <= trace.now & trace.st(T).error -> trace.st(U).error
+        invariant ecommit < dcommit -> ecommit.succ(dcommit) & e_valid & ~e_shadow
+        invariant mcommit <= trace.now & ~trace.st(mcommit).error & m_valid -> ~m_shadow
+        # A shadow bit may remain set on an invalid WB slot. The tag can wait
+        # there, but cannot pass T without an unshadowed valid WB slot.
+        function mem_or_later = m_valid | ~m_shadow | w_valid | ~w_shadow
+        function ex_or_later = e_valid | ~e_shadow | mem_or_later
+        function decode_or_later = d_valid | ~d_shadow | ex_or_later
+        explicit temporal property [clean] forall T. globally (
+            w_shadow & commit = T & T <= trace.now & ~trace.st(T).error -> eventually (~w_shadow & commit = T))
+        proof {
+            tactic skolemize;
+            instantiate joint_progress.enabled;
+            tactic l2s with {
+                invariant globally eventually grant_happens.now
+                invariant commit <= trace.now & ~trace.error(trace.st(commit)) & w_valid -> ~w_shadow
+
+                invariant l2s_waiting & ($l2s_w. ~(w_shadow & commit = _T & _T <= trace.now & ~trace.error(trace.st(_T)) ->
+                    eventually (~w_shadow & commit = _T))) ->
+                    ~(globally (w_shadow & commit = _T & _T <= trace.now & ~trace.error(trace.st(_T)) ->
+                        eventually (~w_shadow & commit = _T)))
+                invariant (~l2s_waiting | ~($l2s_w. ~(w_shadow & commit = _T & _T <= trace.now &
+                    ~trace.error(trace.st(_T)) -> eventually (~w_shadow & commit = _T)))) ->
+                    commit = _T & _T <= trace.now & ~trace.error(trace.st(_T)) &
+                    ~(eventually (~w_shadow & commit = _T))
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+
+                
+                invariant ($was. mem_or_later) -> mem_or_later
+                invariant ($was. ex_or_later) -> ex_or_later
+                invariant ($was. decode_or_later) -> decode_or_later
+                invariant ($happened. grant_happens.now) -> decode_or_later
+                invariant ($was. decode_or_later) & ($happened. grant_happens.now) -> ex_or_later
+                invariant ($was. ex_or_later) & ($happened. grant_happens.now) -> mem_or_later
+                invariant (~w_valid | ~w_shadow) & ($was. mem_or_later) -> ~($happened. grant_happens.now)
+            }
+        }
+    } with cpu, trace, posedge, joint_progress.enabled
+
+    isolate trace_progress = {
+        temporal property [trace_retires] forall T. globally (
+            trace.now = T & ~trace.st(trace.now).error -> eventually (~w_shadow & commit = T)
+        )
+        proof {
+            tactic skolemize;
+            instantiate decode_progress.tag_reaches with T = _T;
+            instantiate top_progress.decoded_retires with T = _T;
+            instantiate writeback_progress.clean with T = _T;
+            tactic l2s with {
+                invariant globally (trace.now = _T & ~trace.error(trace.st(_T)) -> eventually dcommit = _T)
+                invariant globally (dcommit = _T & ~trace.error(trace.st(_T)) -> eventually commit = _T)
+                invariant globally (w_shadow & commit = _T & _T <= trace.now & ~trace.error(trace.st(_T)) ->
+                    eventually (~w_shadow & commit = _T))
+                invariant l2s_waiting &
+                    ($l2s_w. ~(trace.now = _T & ~trace.error(trace.st(trace.now)) ->
+                        eventually (~w_shadow & commit = _T))) ->
+                    ~(globally (trace.now = _T & ~trace.error(trace.st(trace.now)) ->
+                        eventually (~w_shadow & commit = _T)))
+                invariant (~l2s_waiting |
+                    ~($l2s_w. ~(trace.now = _T & ~trace.error(trace.st(trace.now)) ->
+                        eventually (~w_shadow & commit = _T)))) ->
+                    _T <= trace.now & ~trace.error(trace.st(_T)) &
+                    ((eventually dcommit = _T) | (eventually commit = _T)) &
+                    ~(eventually (~w_shadow & commit = _T))
+                invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                invariant ($was. eventually commit = _T) -> eventually commit = _T
+                invariant ($happened. dcommit = _T) -> eventually commit = _T
+                invariant ($was. eventually commit = _T) -> ~($happened. commit = _T)
+            }
+        }
+    } with cpu, trace, posedge, decode_progress.tag_reaches, top_progress.decoded_retires,
+        writeback_progress.clean
 }
 
 # The CPU discharges idc's only assumption: a MEM instruction issues at most

@@ -84,6 +84,212 @@ module isolate idcache(posedge,word,addr,bit,init_mem) = {
             fetch_req & fetch_valid1 -> fetch_addr<<0:0>>:bit = 0
         with mem_ic.ic_props.icache_output1_odd
 
+        # Progress assumptions are antecedents, not new requirements on users.
+        object progress_clock = {
+            action raise
+            relation now
+            after init { now := false }
+            before raise { now := true; now := false }
+            invariant [between_edges] ~now
+            before posedge { call raise }
+        }
+
+        object fetch_ready_event = {
+            action raise
+            relation now
+            after init { now := false }
+            before raise { now := true; now := false }
+            invariant [between_edges] ~now
+            before posedge {
+                if fetch_valid0 & ~data_stall { call raise }
+            }
+        }
+
+        var held_data_addr : addr
+        var held_data_stall : bool
+        var held_fetch_addr : addr
+        object request_history = {
+            after init {
+                held_data_stall := false;
+                held_data_addr := 0;
+                held_fetch_addr := 0
+            }
+            after posedge {
+                held_data_addr := data_addr;
+                held_data_stall := data_stall;
+                held_fetch_addr := fetch_addr
+            }
+        }
+        function data_stable : bool
+        definition data_stable = ~held_data_stall | data_addr = held_data_addr
+        function fetch_stable : bool
+        definition fetch_stable = fetch_addr = held_fetch_addr
+
+        # Drain an unrelated outstanding fill before servicing the held address.
+        # Each phase rank decreases on an edge of a permanently stalled suffix.
+        isolate data_progress = {
+            type rank_t
+            interpret rank_t -> bv[6]
+            wire phase_rank : rank_t
+            definition phase_rank =
+                ((5:rank_t) if ~dc.dfill_on else
+                 ((2:rank_t) if dc.dfill_data_valid else
+                  ((4:rank_t) if main_mem.mbusy else (3:rank_t))))
+                    if dc.dfill_got else
+                ((6:rank_t) if dc.dfill_data_valid else
+                 ((8:rank_t) if main_mem.mbusy else (7:rank_t)))
+            wire rank : rank_t
+            definition rank =
+                (((16:rank_t) if dc.dfill_miss ~= data_addr else (0:rank_t)) + phase_rank)
+                    if dc.dfill_busy else
+                (((10:rank_t) + ((1:rank_t) if dc.d_dirty0 else (0:rank_t))
+                             + ((1:rank_t) if dc.d_dirty1 else (0:rank_t)))
+                    if dc.d_miss else (0:rank_t))
+
+            var previous_rank : rank_t
+            after init { previous_rank := 0 }
+            after posedge { previous_rank := rank }
+            invariant [rank_decreases] held_data_stall & data_stable & data_stall ->
+                rank < previous_rank
+
+            explicit temporal property [unstalled]
+                (globally eventually progress_clock.now) & (globally data_stable)
+                    -> globally eventually ~data_stall
+            proof {
+                tactic l2s with {
+                    invariant globally eventually progress_clock.now
+                    invariant globally data_stable
+                    invariant l2s_waiting & ($l2s_w. ~(eventually ~data_stall)) ->
+                        ~(globally eventually ~data_stall)
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually ~data_stall))) ->
+                        ~(eventually ~data_stall)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ($happened. progress_clock.now) -> held_data_stall
+                    invariant ($was. held_data_stall) -> held_data_stall
+                    invariant l2s_saved & ($l2s_s. held_data_stall) ->
+                        previous_rank <= ($l2s_s. previous_rank)
+                    invariant l2s_saved & ($l2s_s. held_data_stall)
+                        & ($happened. progress_clock.now) ->
+                            previous_rank < ($l2s_s. previous_rank)
+                }
+            }
+
+            # The same rank also rules out denial at every actual clock edge,
+            # even if request inputs change between edges.
+            explicit temporal property [sampled_unstalled]
+                (globally eventually progress_clock.now) & (globally data_stable)
+                    -> globally eventually ~held_data_stall
+            proof {
+                tactic l2s with {
+                    invariant globally eventually progress_clock.now
+                    invariant globally data_stable
+                    invariant l2s_waiting & ($l2s_w. ~(eventually ~held_data_stall)) ->
+                        ~(globally eventually ~held_data_stall)
+                    invariant (~l2s_waiting | ~($l2s_w. ~(eventually ~held_data_stall))) ->
+                        ~(eventually ~held_data_stall)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant l2s_saved ->
+                        previous_rank <= ($l2s_s. previous_rank)
+                    invariant l2s_saved & ($happened. progress_clock.now) ->
+                        previous_rank < ($l2s_s. previous_rank)
+                }
+            }
+        } with self, word, addr, bit, nib, itag, dcline, dc, main_mem, mem_ic, one_data_op
+
+        function fetch_quiet : bool
+        definition fetch_quiet =
+            fetch_req & fetch_stable & ~read_req & ~write_req & ~flush_req
+
+        # D-priority permits starvation under continuing data traffic. On a
+        # quiet suffix, first drain D, then finish any old I fill and this fetch.
+        # Weight 32 makes every D-phase decrease dominate the I rank (at most 24).
+        isolate fetch_progress = {
+            type rank_t
+            interpret rank_t -> bv[9]
+            wire d_rank : rank_t
+            definition d_rank =
+                (((5:rank_t) if ~dc.dfill_on else
+                  ((2:rank_t) if dc.dfill_data_valid else
+                   ((4:rank_t) if main_mem.mbusy else (3:rank_t))))
+                    if dc.dfill_got else
+                 ((6:rank_t) if dc.dfill_data_valid else
+                  ((8:rank_t) if main_mem.mbusy else (7:rank_t))))
+                    if dc.dfill_busy else (0:rank_t)
+            wire i_phase : rank_t
+            definition i_phase =
+                ((5:rank_t) if ~ic.ifill_on else
+                 ((2:rank_t) if ic.ifill_data_valid else
+                  ((4:rank_t) if main_mem.mbusy else (3:rank_t))))
+                    if ic.ifill_got else
+                ((6:rank_t) if ic.ifill_data_valid else
+                 ((8:rank_t) if main_mem.mbusy else (7:rank_t)))
+            wire rank : rank_t
+            definition rank = (32:rank_t) * d_rank +
+                ((((16:rank_t) if ic.ifill_miss ~= fetch_addr else (0:rank_t)) + i_phase)
+                    if ic.ifill_busy else (10:rank_t))
+            var previous_rank : rank_t
+            var quiet_edge : bool
+            after init {
+                previous_rank := 0;
+                quiet_edge := false
+            }
+            after posedge {
+                previous_rank := rank;
+                quiet_edge := (old fetch_quiet) & ~(fetch_valid0 & ~data_stall)
+            }
+            invariant [rank_decreases]
+                quiet_edge & fetch_quiet & ~(fetch_valid0 & ~data_stall) -> rank < previous_rank
+
+            explicit temporal property [live]
+                (globally eventually progress_clock.now) ->
+                globally ((globally fetch_quiet) -> eventually fetch_valid0)
+            proof {
+                tactic l2s with {
+                    invariant globally eventually progress_clock.now
+                    invariant l2s_waiting &
+                        ($l2s_w. ~((globally fetch_quiet) -> eventually fetch_valid0)) ->
+                        ~(globally ((globally fetch_quiet) -> eventually fetch_valid0))
+                    invariant (~l2s_waiting |
+                        ~($l2s_w. ~((globally fetch_quiet) -> eventually fetch_valid0))) ->
+                        (globally fetch_quiet) & ~(eventually fetch_valid0)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ($happened. progress_clock.now) -> quiet_edge
+                    invariant ($was. quiet_edge) -> quiet_edge
+                    invariant l2s_saved & ($l2s_s. quiet_edge) ->
+                        previous_rank <= ($l2s_s. previous_rank)
+                    invariant l2s_saved & ($l2s_s. quiet_edge)
+                        & ($happened. progress_clock.now) ->
+                            previous_rank < ($l2s_s. previous_rank)
+                }
+            }
+
+            # A pulse witnesses joint readiness at an actual transfer edge,
+            # never a remembered grant from before the quiet suffix.
+            explicit temporal property [ready_event]
+                (globally eventually progress_clock.now) ->
+                globally ((globally fetch_quiet) -> eventually fetch_ready_event.now)
+            proof {
+                tactic l2s with {
+                    invariant globally eventually progress_clock.now
+                    invariant l2s_waiting &
+                        ($l2s_w. ~((globally fetch_quiet) -> eventually fetch_ready_event.now)) ->
+                        ~(globally ((globally fetch_quiet) -> eventually fetch_ready_event.now))
+                    invariant (~l2s_waiting |
+                        ~($l2s_w. ~((globally fetch_quiet) -> eventually fetch_ready_event.now))) ->
+                        (globally fetch_quiet) & ~(eventually fetch_ready_event.now)
+                    invariant (l2s_saved | l2s_frozen) -> ~l2s_waiting
+                    invariant ($happened. progress_clock.now) -> quiet_edge
+                    invariant ($was. quiet_edge) -> quiet_edge
+                    invariant l2s_saved & ($l2s_s. quiet_edge) ->
+                        previous_rank <= ($l2s_s. previous_rank)
+                    invariant l2s_saved & ($l2s_s. quiet_edge)
+                        & ($happened. progress_clock.now) ->
+                            previous_rank < ($l2s_s. previous_rank)
+                }
+            }
+        } with self, word, addr, bit, nib, itag, icline, dcline, ic, dc, main_mem, mem_ic, one_data_op
+
+
     }
 
     # ======================= implementation ================================
@@ -535,6 +741,7 @@ module isolate idcache(posedge,word,addr,bit,init_mem) = {
             } with self, word, addr, nib, bit, dcline, itag, dc, main_mem, mem_ic
         } with this, dc
     }
+
     }
 
     # ============================ wiring (module normal section: visible to all
